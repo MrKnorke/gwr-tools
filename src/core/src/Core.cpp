@@ -1,0 +1,422 @@
+#include "Core.h"
+
+#include "GameApi.h"
+#include "ModuleManager.h"
+#include "Overlay.h"
+#include "SettingsWindow.h"
+#include "Toasts.h"
+#include "TopBar.h"
+#include "game/BuildLoader.h"
+#include "game/GameText.h"
+#include "game/GameUtil.h"
+
+#include <gwr/KeyNames.h>
+#include <gwr/Log.h>
+#include <gwr/Paths.h>
+#include <gwr/TextUtil.h>
+#include <gwr/Version.h>
+#include <gwr/sdk/ModuleBase.h>
+#include <gwr/ui/Theme.h>
+
+#include <GWCA/GWCA.h>
+#include <GWCA/Managers/GameThreadMgr.h>
+#include <GWCA/Managers/RenderMgr.h>
+#include <GWCA/Utilities/Hook.h>
+#include <GWCA/Utilities/Hooker.h>
+
+#include <imgui.h>
+
+#include <atomic>
+#include <chrono>
+#include <format>
+
+namespace gwr::core {
+
+namespace {
+
+enum class Phase { Idle, Starting, Running, Stopping, Stopped };
+
+HMODULE g_self = nullptr;
+HMODULE g_gwca = nullptr;
+std::atomic<Phase> g_phase{Phase::Idle};
+std::atomic<bool> g_unload_requested{false};
+std::atomic<bool> g_render_done{false};
+
+ModuleManager g_modules;
+TopBar g_bar;
+SettingsWindow g_settings;
+bool g_bar_open = false;
+float g_applied_scale = 0.0f;
+
+HWND g_hwnd = nullptr;
+WNDPROC g_old_wndproc = nullptr;
+bool g_right_mouse_down = false;
+
+GW::HookEntry g_game_thread_entry;
+std::chrono::steady_clock::time_point g_last_update{};
+
+struct Hotkey {
+    std::string source;
+    UINT vk = 0;
+    bool ctrl = false;
+    bool shift = false;
+    bool alt = false;
+} g_hotkey;
+
+sdk::HostApi g_host{};
+
+// --- Host API (what modules and plugins may call) ----------------------------
+
+void* ImGuiAlloc(size_t size, void*)
+{
+    return malloc(size);
+}
+
+void ImGuiFree(void* ptr, void*)
+{
+    free(ptr);
+}
+
+void HostLog(sdk::LogLevel level, const char* module_id, const char* message)
+{
+    const auto text = std::format("[{}] {}", module_id ? module_id : "?", message ? message : "");
+    switch (level) {
+    case sdk::LogLevel::Error: log::Write(log::Level::Error, text); break;
+    case sdk::LogLevel::Warn: log::Write(log::Level::Warn, text); break;
+    case sdk::LogLevel::Debug: log::Write(log::Level::Debug, text); break;
+    case sdk::LogLevel::Info: log::Write(log::Level::Info, text); break;
+    }
+}
+
+void HostToast(sdk::LogLevel level, const char* message)
+{
+    toasts::Push(level, message ? message : "");
+}
+
+bool HostGameplayAllowed()
+{
+    return game::GameplayAllowed();
+}
+
+void* HostGameWindow()
+{
+    return g_hwnd;
+}
+
+float HostUiScale()
+{
+    return g_modules.GetProfile().ui_scale;
+}
+
+void HostRequestSave(const char* module_id)
+{
+    if (module_id) g_modules.RequestSave(module_id);
+}
+
+bool HostLayoutMode()
+{
+    return g_bar_open;
+}
+
+void FillHostApi()
+{
+    const auto& fonts = ui::GetFonts();
+    g_host = sdk::HostApi{
+        .abi_version = sdk::kAbiVersion,
+        .struct_size = sizeof(sdk::HostApi),
+        .imgui_context = ImGui::GetCurrentContext(),
+        .imgui_alloc = ImGuiAlloc,
+        .imgui_free = ImGuiFree,
+        .imgui_alloc_user_data = nullptr,
+        .imgui_version = IMGUI_VERSION,
+        .font_regular = fonts.regular,
+        .font_bold = fonts.bold,
+        .log = HostLog,
+        .toast = HostToast,
+        .gameplay_allowed = HostGameplayAllowed,
+        .game_window = HostGameWindow,
+        .ui_scale = HostUiScale,
+        .request_save = HostRequestSave,
+        .layout_mode = HostLayoutMode,
+    };
+    sdk::g_host = &g_host;
+}
+
+// --- Hotkey --------------------------------------------------------------------
+
+void RefreshHotkey()
+{
+    const auto& text = g_modules.GetProfile().bar_hotkey;
+    if (text == g_hotkey.source) return;
+    Hotkey hk{.source = text};
+    const auto parsed = keys::Parse(text);
+    for (const auto& k : parsed.keys) {
+        if (k.vk == VK_LCONTROL || k.vk == VK_RCONTROL) hk.ctrl = true;
+        else if (k.vk == VK_LSHIFT || k.vk == VK_RSHIFT) hk.shift = true;
+        else if (k.vk == VK_LMENU || k.vk == VK_RMENU) hk.alt = true;
+        else if (!k.modifier) hk.vk = k.vk ? k.vk : MapVirtualKeyW(k.scan | (k.extended ? 0xE000u : 0u), MAPVK_VSC_TO_VK_EX);
+    }
+    if (!parsed.valid() || hk.vk == 0) {
+        log::Warn("bar hotkey \"{}\" is invalid, using Strg+F12", text);
+        hk.vk = VK_F12;
+        hk.ctrl = true;
+    }
+    g_hotkey = hk;
+}
+
+bool HotkeyPressed(WPARAM vk)
+{
+    if (g_hotkey.vk == 0 || vk != g_hotkey.vk) return false;
+    const bool ctrl = GetKeyState(VK_CONTROL) < 0;
+    const bool shift = GetKeyState(VK_SHIFT) < 0;
+    const bool alt = GetKeyState(VK_MENU) < 0;
+    return ctrl == g_hotkey.ctrl && shift == g_hotkey.shift && alt == g_hotkey.alt;
+}
+
+// --- Window procedure ----------------------------------------------------------
+
+LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
+{
+    if (g_phase != Phase::Running || !overlay::Ready()) return CallWindowProcW(g_old_wndproc, hwnd, message, wparam, lparam);
+
+    switch (message) {
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONDBLCLK:
+        if (!ImGui::GetIO().WantCaptureMouse) g_right_mouse_down = true;
+        break;
+    case WM_RBUTTONUP:
+        // The release of a camera drag belongs to the game alone; ImGui never saw the press.
+        if (g_right_mouse_down) {
+            g_right_mouse_down = false;
+            if (g_modules.WndProc(message, wparam, lparam)) return 0;
+            return CallWindowProcW(g_old_wndproc, hwnd, message, wparam, lparam);
+        }
+        break;
+    case WM_MOUSEMOVE:
+        if (!(wparam & MK_RBUTTON)) g_right_mouse_down = false;  // release missed (e.g. alt-tab mid-drag)
+        break;
+    case WM_KILLFOCUS:
+        g_right_mouse_down = false;
+        break;
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN: {
+        const bool repeat = (lparam & (1 << 30)) != 0;
+        if (HotkeyPressed(wparam)) {
+            if (!repeat) ToggleBar();
+            return 0;
+        }
+        if (wparam == VK_ESCAPE && g_bar_open && !ImGui::GetIO().WantTextInput) {
+            SetBarOpen(false);
+            return 0;
+        }
+        break;
+    }
+    default:
+        break;
+    }
+
+    if (overlay::HandleMessage(hwnd, message, wparam, lparam, g_right_mouse_down)) return 0;
+    if (g_modules.WndProc(message, wparam, lparam)) return 0;
+    return CallWindowProcW(g_old_wndproc, hwnd, message, wparam, lparam);
+}
+
+void AttachWndProc()
+{
+    if (g_old_wndproc || !g_hwnd) return;
+    g_old_wndproc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(WndProc)));
+}
+
+void DetachWndProc()
+{
+    if (!g_old_wndproc) return;
+    SetWindowLongPtrW(g_hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_old_wndproc));
+    g_old_wndproc = nullptr;
+}
+
+// --- Render / game thread callbacks ----------------------------------------------
+
+bool InitializeOnRenderThread(IDirect3DDevice9* device)
+{
+    g_hwnd = game::WindowHandle();
+    if (!g_hwnd || !overlay::Initialize(device, g_hwnd, 1.0f)) {
+        log::Error("could not initialize the overlay");
+        return false;
+    }
+    FillHostApi();
+    g_modules.Initialize(&g_host);
+    g_applied_scale = 0.0f;
+    RefreshHotkey();
+    AttachWndProc();
+    g_phase = Phase::Running;
+    toasts::Push(sdk::LogLevel::Info, std::format("GWR Tools {} loaded · {} opens the bar", kVersion, g_modules.GetProfile().bar_hotkey));
+    log::Info("overlay running");
+    return true;
+}
+
+void ShutdownOnRenderThread()
+{
+    g_phase = Phase::Stopping;
+    DetachWndProc();
+    g_modules.Shutdown();
+    overlay::Shutdown();
+    g_render_done = true;
+}
+
+void __cdecl OnRender(IDirect3DDevice9* device)
+{
+    if (g_render_done) return;
+    if (g_unload_requested) {
+        ShutdownOnRenderThread();
+        return;
+    }
+    if (!overlay::Ready() && !InitializeOnRenderThread(device)) {
+        g_unload_requested = true;
+        return;
+    }
+
+    g_modules.Tick();
+    RefreshHotkey();
+    const float scale = g_modules.GetProfile().ui_scale;
+    if (scale != g_applied_scale) {
+        overlay::ApplyScale(scale);
+        g_applied_scale = scale;
+    }
+
+    overlay::BeginFrame();
+    if (game::ShouldDrawOverlay()) {
+        g_modules.Draw();
+        g_settings.Draw(g_modules);
+        g_bar.Draw(g_modules, g_bar_open);
+        toasts::Draw(g_bar.Height() + 8.0f);
+    }
+    overlay::EndFrame();
+}
+
+void __cdecl OnDeviceReset(IDirect3DDevice9*)
+{
+    overlay::OnDeviceReset();
+}
+
+void OnGameThread(GW::HookStatus*)
+{
+    if (g_phase != Phase::Running) return;
+    const auto now = std::chrono::steady_clock::now();
+    const float dt = g_last_update.time_since_epoch().count() == 0 ? 0.0f : std::chrono::duration<float>(now - g_last_update).count();
+    g_last_update = now;
+    g_modules.Update(dt);
+    game_util::Tick();
+    build_loader::Tick();
+}
+
+// --- Worker thread ----------------------------------------------------------------
+
+bool LoadGwca()
+{
+    const auto path = paths::InstallDir(g_self) / kGwcaDllName;
+    if (const HMODULE existing = GetModuleHandleW(kGwcaDllName)) {
+        wchar_t loaded[MAX_PATH]{};
+        GetModuleFileNameW(existing, loaded, MAX_PATH);
+        if (_wcsicmp(loaded, path.c_str()) != 0) {
+            log::Error("another gwca.dll is already loaded ({}); is GWToolbox running in this client?", text::Narrow(loaded));
+            return false;
+        }
+    }
+    g_gwca = LoadLibraryW(path.c_str());
+    if (!g_gwca) log::Error("could not load {} (error {})", text::Narrow(path.wstring()), GetLastError());
+    return g_gwca != nullptr;
+}
+
+void Fail(const wchar_t* message)
+{
+    MessageBoxW(nullptr, message, L"GWR Tools", MB_ICONWARNING | MB_OK | MB_TOPMOST);
+}
+
+DWORD WINAPI WorkerThread(LPVOID)
+{
+    log::Open(paths::LogFile(std::format("core-{}", GetCurrentProcessId()), g_self));
+    log::Info("GWR Tools {} starting in process {}", kVersion, GetCurrentProcessId());
+    g_phase = Phase::Starting;
+
+    if (GetModuleHandleW(L"GWToolboxdll.dll")) {
+        Fail(L"GWToolbox is already running in this Guild Wars client.\nGWR Tools and GWToolbox hook the same game functions; please use only one of them.");
+    }
+    else if (!LoadGwca()) {
+        Fail(L"gwca.dll could not be loaded. Make sure it sits next to gwr_core.dll and is not blocked by your anti-virus.");
+    }
+    else if (!GW::Initialize()) {
+        log::Error("GW::Initialize failed (game version not supported by this GWCA build?)");
+        Fail(L"GWCA could not attach to this Guild Wars version. Update GWR Tools (third_party/gwca).");
+    }
+    else if (GW::Render::GetBackend() == GW::Render::Backend::GLES3) {
+        log::Error("GLES3 renderer is not supported yet");
+        Fail(L"Guild Wars runs with the OpenGL ES renderer. GWR Tools currently needs the DirectX 9 renderer.");
+        GW::Terminate();
+    }
+    else {
+        GW::Render::SetRenderCallback(OnRender);
+        GW::Render::SetResetCallback(OnDeviceReset);
+        GW::GameThread::RegisterGameThreadCallback(&g_game_thread_entry, OnGameThread);
+        GW::EnableHooks();
+        log::Info("GWCA ready, waiting for the first frame");
+
+        while (!g_render_done) Sleep(50);
+        // The game may still call back with decoded strings; our callback lives in this dll.
+        for (int i = 0; i < 40 && game_text::Pending() > 0; ++i) Sleep(50);
+
+        GW::GameThread::RemoveGameThreadCallback(&g_game_thread_entry);
+        GW::Render::SetRenderCallback(nullptr);
+        GW::Render::SetResetCallback(nullptr);
+        GW::DisableHooks();
+        while (GW::Hook::GetInHookCount() > 0) Sleep(16);
+        Sleep(50);
+        GW::Terminate();
+    }
+
+    g_phase = Phase::Stopped;
+    log::Info("GWR Tools stopped");
+    log::Close();
+    if (g_gwca) FreeLibrary(g_gwca);
+    FreeLibraryAndExitThread(g_self, 0);
+}
+
+}
+
+void Start(HMODULE self)
+{
+    g_self = self;
+    if (const HANDLE thread = CreateThread(nullptr, 0, WorkerThread, nullptr, 0, nullptr)) CloseHandle(thread);
+}
+
+void RequestUnload()
+{
+    // Before the overlay is up the render callback may never run; there is nothing to tear down then.
+    if (g_phase != Phase::Running) g_render_done = true;
+    g_unload_requested = true;
+}
+
+ModuleManager& Modules()
+{
+    return g_modules;
+}
+
+void OpenSettings(std::string_view module_id)
+{
+    g_settings.Open(module_id);
+}
+
+void ToggleBar()
+{
+    SetBarOpen(!g_bar_open);
+}
+
+bool BarOpen()
+{
+    return g_bar_open;
+}
+
+void SetBarOpen(bool open)
+{
+    g_bar_open = open;
+}
+
+}

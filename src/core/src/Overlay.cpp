@@ -1,0 +1,144 @@
+#include "Overlay.h"
+
+#include <gwr/Paths.h>
+#include <gwr/ui/Theme.h>
+
+#include <d3d9.h>
+#include <windowsx.h>
+#include <imgui.h>
+#include <imgui_impl_dx9.h>
+#include <imgui_impl_win32.h>
+
+#include <string>
+
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam);
+
+namespace gwr::core::overlay {
+
+namespace {
+bool g_ready = false;
+std::string g_ini_path;
+
+bool IsMouseMessage(UINT m)
+{
+    return m >= WM_MOUSEFIRST && m <= WM_MOUSELAST;
+}
+
+bool IsButtonUp(UINT m)
+{
+    return m == WM_LBUTTONUP || m == WM_RBUTTONUP || m == WM_MBUTTONUP || m == WM_XBUTTONUP;
+}
+
+bool IsKeyboardMessage(UINT m)
+{
+    return (m >= WM_KEYFIRST && m <= WM_KEYLAST) || m == WM_CHAR || m == WM_SYSCHAR || m == WM_UNICHAR || m == WM_IME_CHAR;
+}
+}
+
+bool Initialize(IDirect3DDevice9* device, HWND window, float scale)
+{
+    if (g_ready) return true;
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    auto& io = ImGui::GetIO();
+    g_ini_path = (paths::SettingsDir() / L"imgui.ini").string();
+    io.IniFilename = g_ini_path.c_str();
+    io.MouseDrawCursor = false;
+    io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+    io.ConfigNavCaptureKeyboard = false;
+    io.ConfigWindowsMoveFromTitleBarOnly = true;
+
+    if (!ImGui_ImplWin32_Init(window) || !ImGui_ImplDX9_Init(device)) {
+        ImGui::DestroyContext();
+        return false;
+    }
+    ui::LoadFonts(io);
+    ui::ApplyStyle(scale, 0.92f);
+    g_ready = true;
+    return true;
+}
+
+void Shutdown()
+{
+    if (!g_ready) return;
+    g_ready = false;
+    ImGui_ImplDX9_Shutdown();
+    ImGui_ImplWin32_Shutdown();
+    ImGui::DestroyContext();
+}
+
+bool Ready()
+{
+    return g_ready;
+}
+
+void BeginFrame()
+{
+    ImGui_ImplDX9_NewFrame();
+    ImGui_ImplWin32_NewFrame();
+    ImGui::NewFrame();
+}
+
+void EndFrame()
+{
+    ImGui::EndFrame();
+    ImGui::Render();
+    ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
+}
+
+void OnDeviceReset()
+{
+    if (g_ready) ImGui_ImplDX9_InvalidateDeviceObjects();
+}
+
+void ApplyScale(float scale)
+{
+    if (g_ready) ui::ApplyStyle(scale, 0.92f);
+}
+
+// Feeds a mouse message to ImGui without going through its Win32 backend. The backend calls
+// SetCapture/ReleaseCapture on every button press/release and TrackMouseEvent on every move. GW relies on
+// owning the mouse capture for its own drags (moving items in the inventory/storage/merchant, dragging
+// skills, left- and right-drag camera): ImGui's ReleaseCapture on the button-up message sends
+// WM_CAPTURECHANGED to the game before it sees the release, and GW cancels the drag (the item snaps back).
+// Without TrackMouseEvent the backend polls the cursor position every frame instead (MouseTrackedArea == 0).
+void FeedMouse(ImGuiIO& io, UINT message, WPARAM wparam, LPARAM lparam)
+{
+    auto pos = [&] { io.AddMousePosEvent(static_cast<float>(GET_X_LPARAM(lparam)), static_cast<float>(GET_Y_LPARAM(lparam))); };
+    auto xbutton = [&] { return GET_XBUTTON_WPARAM(wparam) == XBUTTON1 ? 3 : 4; };
+    switch (message) {
+    case WM_MOUSEMOVE: pos(); break;
+    case WM_LBUTTONDOWN: case WM_LBUTTONDBLCLK: pos(); io.AddMouseButtonEvent(0, true); break;
+    case WM_RBUTTONDOWN: case WM_RBUTTONDBLCLK: pos(); io.AddMouseButtonEvent(1, true); break;
+    case WM_MBUTTONDOWN: case WM_MBUTTONDBLCLK: pos(); io.AddMouseButtonEvent(2, true); break;
+    case WM_XBUTTONDOWN: case WM_XBUTTONDBLCLK: pos(); io.AddMouseButtonEvent(xbutton(), true); break;
+    case WM_LBUTTONUP: pos(); io.AddMouseButtonEvent(0, false); break;
+    case WM_RBUTTONUP: pos(); io.AddMouseButtonEvent(1, false); break;
+    case WM_MBUTTONUP: pos(); io.AddMouseButtonEvent(2, false); break;
+    case WM_XBUTTONUP: pos(); io.AddMouseButtonEvent(xbutton(), false); break;
+    case WM_MOUSEWHEEL: io.AddMouseWheelEvent(0.0f, static_cast<float>(GET_WHEEL_DELTA_WPARAM(wparam)) / WHEEL_DELTA); break;
+    case WM_MOUSEHWHEEL: io.AddMouseWheelEvent(-static_cast<float>(GET_WHEEL_DELTA_WPARAM(wparam)) / WHEEL_DELTA, 0.0f); break;
+    default: break;
+    }
+}
+
+bool HandleMessage(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam, bool game_owns_mouse)
+{
+    if (!g_ready) return false;
+    auto& io = ImGui::GetIO();
+    if (IsMouseMessage(message)) {
+        // While the game drags the camera (right button held in the world) ImGui must not see the mouse at all.
+        if (game_owns_mouse) return false;
+        FeedMouse(io, message, wparam, lparam);
+        // Releases and moves always reach the game so a drag that started in the world ends there.
+        if (message == WM_MOUSEMOVE || IsButtonUp(message)) return false;
+        return io.WantCaptureMouse;
+    }
+    // Non-client mouse and leave notifications belong to the game; the backend would start TrackMouseEvent.
+    if (message == WM_NCMOUSEMOVE || message == WM_NCMOUSELEAVE || message == WM_MOUSELEAVE) return false;
+    ImGui_ImplWin32_WndProcHandler(hwnd, message, wparam, lparam);
+    if (IsKeyboardMessage(message)) return io.WantTextInput;
+    return false;
+}
+
+}

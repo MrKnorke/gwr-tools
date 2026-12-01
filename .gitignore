@@ -1,0 +1,9 @@
+/build/
+/dist/
+/out/
+/.vs/
+/.vscode/
+*.user
+CMakeUserPresets.json
+
+/GWToolboxpp/

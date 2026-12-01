@@ -1,0 +1,3 @@
+Prebuilt GWCA 4.8.10.0
+Source: https://github.com/gwdevhub/GWToolboxpp/tree/1ce867e5557622408132495b92766ba3e59c1b76/Dependencies/GWCA
+Update with scripts/update-gwca.ps1
